@@ -18,13 +18,26 @@ python train_crack.py
 ```bash
 bash setup_linux.sh --base    # 仅安装基础模型环境
 bash setup_linux.sh --check   # 检查已有环境，不重新安装
-python train_crack.py --resume  # 继续中断的正式训练
+python train_crack.py          # 有断点则自动继续；没有则从预训练权重开始
+python train_crack.py --resume # 要求从当前目录的最新完整断点继续
+python train_crack.py --resume work_dirs/crack_tiny/iter_1200.pth # 指定断点
 python train_crack.py --test work_dirs/crack_tiny/best_mIoU_iter_1000.pth  # 替换为实际最佳权重路径
 ```
 
 原始 `crack-seg` 数据随仓库提供：训练 3719 张、验证 200 张、测试 112 张。训练入口把 YOLO 多边形标注转换为背景=0、裂缝=1 的语义掩码，结果保存在 `crack-seg-mmseg/`；原始数据保持不变。新增的两张训练 PNG 也会纳入，图片格式会在生成的数据目录中统一。
 
-默认采用 ImageNet 预训练 Spatial-Mamba-Tiny 骨干 + 新建 UPerNet 二分类头，416×416 输入、batch size 2、梯度累积 4 次、AMP、20000 次迭代，每 1000 次验证并保存权重。预训练文件自动校验与 Tiny 骨干的参数形状及实际加载值；`--smoke-test` 运行两次迭代和两张验证图，并检查优化器是否实际更新参数。
+默认采用 ImageNet 预训练 Spatial-Mamba-Tiny 骨干 + 新建 UPerNet 二分类头，416×416 输入、batch size 2、梯度累积 4 次、AMP、20000 次迭代，每 1000 次验证、每 100 次迭代保存完整断点。预训练文件自动校验与 Tiny 骨干的参数形状及实际加载值；`--smoke-test` 运行两次迭代和两张验证图，并检查优化器是否实际更新参数。每次默认试训使用独立的带时间戳目录。
+
+笔记本暂停与恢复：按一次 **Ctrl+C**，程序会完成当前梯度累积周期、保存断点，显示 `PAUSED SAFELY` 后退出；也支持 Linux `SIGTERM`。下次激活环境并运行同一条命令即可自动继续。恢复包含模型、AdamW 优化器、学习率调度器、AMP 缩放及迭代进度；随机增强/数据加载的顺序不保证与从不中断的运行逐位一致。验证过程中暂停会等待当前验证阶段结束。
+
+断点先写临时文件、同步完成后再替换目标文件，最近 3 个常规断点与最佳验证模型会保留。若最新断点不可读取，会回退到前一个完整断点；移动项目后也能从当前训练目录查找断点。同一训练目录只允许一个训练进程。突然断电、强制结束或系统崩溃只能恢复到之前已保存的断点。
+
+```bash
+python train_crack.py --save-interval 40 # 更频繁保存，间隔必须是梯度累积次数 4 的倍数
+python train_crack.py --fresh --work-dir work_dirs/crack_tiny_run2 # 新建一轮训练，保留旧结果
+```
+
+自定义 `--work-dir` 的任务恢复时要继续使用相同目录。`--fresh` 不覆盖已有断点；`--resume` 找不到完整断点时会报错。已完成目标迭代次数的任务再次启动会提示已完成。
 
 训练配置：[`segmentation/configs/crack/spatial_mamba_tiny_crack.py`](segmentation/configs/crack/spatial_mamba_tiny_crack.py)。正式训练结果在 `work_dirs/crack_tiny/`，最佳模型是 `best_mIoU_iter_*.pth`。关注验证表中 `crack` 类的 IoU、Dice；测试集用于最终评估。
 

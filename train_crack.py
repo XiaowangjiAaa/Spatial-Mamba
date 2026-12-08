@@ -121,43 +121,83 @@ def main():
     parser.add_argument('--download-pretrained', action='store_true')
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--smoke-test', action='store_true', help='Two training iterations and two validation images')
-    parser.add_argument('--resume', action='store_true')
+    restart = parser.add_mutually_exclusive_group()
+    restart.add_argument('--resume', nargs='?', const='auto', metavar='CHECKPOINT',
+                         help='Require resume, optionally from a specific checkpoint. Default: auto-resume if available.')
+    restart.add_argument('--fresh', action='store_true', help='Start a new run; use a new work directory if checkpoints exist')
+    parser.add_argument('--save-interval', type=int, default=100, help='Save every N iterations (multiple of 4, default 100)')
+    parser.add_argument('--max-iters', type=int, help='Total iteration target, including resumed progress')
     parser.add_argument('--test', type=Path, help='Evaluate a trained checkpoint on the held-out test split')
     parser.add_argument('--work-dir', type=Path)
     args = parser.parse_args()
-    if args.resume and (args.smoke_test or args.test):
-        parser.error('--resume cannot be combined with --smoke-test or --test')
+    if args.test and (args.resume or args.fresh or args.smoke_test):
+        parser.error('--test cannot be combined with --resume, --fresh or --smoke-test')
+    if args.save_interval <= 0 or (args.max_iters is not None and args.max_iters <= 0):
+        parser.error('Iteration counts must be positive')
     os.chdir(ROOT)
+    if args.smoke_test and args.work_dir is None:
+        from datetime import datetime
+        args.work_dir = ROOT / 'work_dirs' / ('crack_tiny_smoke_' + datetime.now().strftime('%Y%m%d_%H%M%S'))
+    work_dir = (args.work_dir or ROOT / 'work_dirs/crack_tiny').resolve()
+    from segmentation.laptop_training import training_lock
+    with training_lock(work_dir):
+        run(args, work_dir)
+
+
+def run(args, work_dir):
+    from segmentation.laptop_training import AtomicRunner, LaptopPauseHook, close_dataloaders, resolve_checkpoint
     destination = ROOT / 'crack-seg-mmseg'
     prepare(args.data.resolve(), destination)
     if args.prepare_only:
         return
+    checkpoint, checkpoint_meta = (None, None) if args.test else resolve_checkpoint(
+        work_dir, explicit=args.resume if args.resume not in (None, 'auto') else None)
+    if args.fresh and checkpoint:
+        raise RuntimeError('This directory already contains checkpoints. Select a new --work-dir for --fresh.')
+    if args.resume and checkpoint is None:
+        raise FileNotFoundError(f'No full checkpoint found in {work_dir}')
+    if checkpoint:
+        print(f'Resuming {checkpoint} at iteration {checkpoint_meta["iter"]}', flush=True)
     normalized = None
-    if not args.test and not args.resume:
+    if not args.test and checkpoint is None:
         weights, normalized = pretrained(args.weights.resolve(), args.download_pretrained)
         os.environ['CRACK_PRETRAINED'] = str(weights)
     else:
         os.environ.pop('CRACK_PRETRAINED', None)
     os.environ['CRACK_DATA_ROOT'] = str(destination)
     from mmengine.config import Config
-    from mmengine.runner import Runner
     cfg = Config.fromfile(ROOT / 'segmentation/configs/crack/spatial_mamba_tiny_crack.py')
-    cfg.work_dir = str((args.work_dir or ROOT / 'work_dirs' / ('crack_tiny_smoke' if args.smoke_test else 'crack_tiny')).resolve())
-    cfg.resume = args.resume
+    cfg.work_dir = str(work_dir)
+    cfg.resume = checkpoint is not None
+    cfg.load_from = str(checkpoint) if checkpoint else None
+    cfg.default_hooks.checkpoint.interval = args.save_interval
     if args.smoke_test:
-        cfg.train_cfg.max_iters = 2
+        cfg.train_cfg.max_iters = (checkpoint_meta['iter'] if checkpoint else 0) + 2
         cfg.train_cfg.val_interval = 2
         cfg.optim_wrapper.accumulative_counts = 1
         cfg.default_hooks.logger.interval = 1
         cfg.default_hooks.checkpoint.interval = 2
         cfg.val_dataloader.dataset.indices = [0, 1]
+    if args.max_iters is not None:
+        cfg.train_cfg.max_iters = args.max_iters
+    accumulation = cfg.optim_wrapper.accumulative_counts
+    if cfg.default_hooks.checkpoint.interval % accumulation:
+        raise ValueError(f'--save-interval must be a multiple of gradient accumulation ({accumulation})')
+    settings = dict(batch_size=cfg.train_dataloader.batch_size, accumulation=accumulation)
+    if checkpoint_meta and checkpoint_meta.get('laptop_training', settings) != settings:
+        raise ValueError('Keep the same batch size and accumulation when resuming this run.')
+    if checkpoint and checkpoint_meta['iter'] >= cfg.train_cfg.max_iters:
+        print(f'Training already reached {checkpoint_meta["iter"]} iterations; nothing to resume.', flush=True)
+        return
+    for loader in (cfg.train_dataloader, cfg.val_dataloader, cfg.test_dataloader):
+        loader.worker_init_fn = dict(type='laptop_worker_init', num_workers=loader.num_workers, seed=42)
     if args.test:
         cfg.load_from = str(args.test.resolve())
         if not args.test.is_file():
             raise FileNotFoundError(args.test)
-    if args.resume and not (Path(cfg.work_dir) / 'last_checkpoint').is_file():
-        raise FileNotFoundError(f'No training checkpoint to resume in {cfg.work_dir}')
-    runner = Runner.from_cfg(cfg)
+    runner = AtomicRunner.from_cfg(cfg)
+    pause = LaptopPauseHook(settings, verify_updates=args.smoke_test)
+    runner.register_hook(pause)
     if normalized is not None:
         import torch
         for name, value in runner.model.backbone.state_dict().items():
@@ -167,12 +207,15 @@ def main():
     if args.test:
         runner.test()
     else:
-        before = runner.model.decode_head.conv_seg.weight.detach().clone() if args.smoke_test else None
-        runner.train()
-        if args.smoke_test:
+        with pause.signals():
+            try:
+                runner.train()
+            finally:
+                close_dataloaders(runner)
+        if args.smoke_test and not pause.paused:
             import torch
             assert runner.optim_wrapper.optimizer.state, 'AMP skipped every optimizer step'
-            assert not torch.equal(before, runner.model.decode_head.conv_seg.weight), 'Head weights did not update'
+            assert not torch.equal(pause.before_head, runner.model.decode_head.conv_seg.weight), 'Head weights did not update'
             print('SMOKE TEST PASSED: pretrained backbone, finite optimizer updates and validation.', flush=True)
 
 
