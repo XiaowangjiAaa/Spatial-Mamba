@@ -119,7 +119,9 @@ def main():
     parser.add_argument('--task', choices=('instance', 'semantic'), default='instance',
                         help='instance: Mask R-CNN with Box/Mask mAP (default); semantic: UPerNet with IoU/Dice')
     parser.add_argument('--data', type=Path, default=ROOT / 'crack-seg')
-    parser.add_argument('--weights', type=Path, default=ROOT / 'pretrained/spatial_mamba_tiny.pth')
+    parser.add_argument('--pretrain', choices=('coco', 'imagenet'),
+                        help='Default: full COCO model for instance segmentation, ImageNet backbone for semantic')
+    parser.add_argument('--weights', type=Path, help='Override the selected pretrained checkpoint path')
     parser.add_argument('--download-pretrained', action='store_true')
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--smoke-test', action='store_true', help='Two training iterations and two validation images')
@@ -132,6 +134,12 @@ def main():
     parser.add_argument('--test', type=Path, help='Evaluate a trained checkpoint on the held-out test split')
     parser.add_argument('--work-dir', type=Path)
     args = parser.parse_args()
+    args.pretrain = args.pretrain or ('coco' if args.task == 'instance' else 'imagenet')
+    if args.task == 'semantic' and args.pretrain == 'coco':
+        parser.error('--pretrain coco is for instance segmentation; use imagenet for semantic')
+    if args.weights is None:
+        filename = 'spatial_mamba_tiny_coco_1x.pth' if args.pretrain == 'coco' else 'spatial_mamba_tiny.pth'
+        args.weights = ROOT / 'pretrained' / filename
     if args.test and (args.resume or args.fresh or args.smoke_test):
         parser.error('--test cannot be combined with --resume, --fresh or --smoke-test')
     if args.save_interval <= 0 or (args.max_iters is not None and args.max_iters <= 0):
@@ -139,8 +147,8 @@ def main():
     os.chdir(ROOT)
     if args.smoke_test and args.work_dir is None:
         from datetime import datetime
-        args.work_dir = ROOT / 'work_dirs' / (f'crack_{args.task}_smoke_' + datetime.now().strftime('%Y%m%d_%H%M%S'))
-    default_run = 'crack_instance_tiny' if args.task == 'instance' else 'crack_tiny'
+        args.work_dir = ROOT / 'work_dirs' / (f'crack_{args.task}_{args.pretrain}_smoke_' + datetime.now().strftime('%Y%m%d_%H%M%S'))
+    default_run = ('crack_instance_tiny_coco' if args.pretrain == 'coco' else 'crack_instance_tiny') if args.task == 'instance' else 'crack_tiny'
     work_dir = (args.work_dir or ROOT / 'work_dirs' / default_run).resolve()
     from segmentation.laptop_training import training_lock
     with training_lock(work_dir):
@@ -171,7 +179,12 @@ def run(args, work_dir):
             raise ValueError(f'This is a {previous_task} checkpoint; it cannot resume {args.task} training. Use the pretrained backbone for a new run.')
         print(f'Resuming {checkpoint} at iteration {checkpoint_meta["iter"]}', flush=True)
     normalized = None
-    if not args.test and checkpoint is None:
+    coco_weights = None
+    if not args.test and checkpoint is None and args.pretrain == 'coco':
+        from detection.coco_transfer import download_coco_weights
+        coco_weights = download_coco_weights(args.weights.resolve(), args.download_pretrained)
+        os.environ.pop('CRACK_PRETRAINED', None)
+    elif not args.test and checkpoint is None:
         weights, normalized = pretrained(args.weights.resolve(), args.download_pretrained)
         os.environ['CRACK_PRETRAINED'] = str(weights)
     else:
@@ -183,6 +196,7 @@ def run(args, work_dir):
               else 'segmentation/configs/crack/spatial_mamba_tiny_crack.py')
     cfg = Config.fromfile(ROOT / config)
     cfg.work_dir = str(work_dir)
+    cfg.pretraining = dict(mode=args.pretrain, source=str(args.weights.resolve()))
     cfg.resume = checkpoint is not None
     cfg.load_from = str(checkpoint) if checkpoint else None
     cfg.default_hooks.checkpoint.interval = args.save_interval
@@ -202,6 +216,11 @@ def run(args, work_dir):
     prior = checkpoint_meta.get('laptop_training', {}) if checkpoint_meta else {}
     if any(prior.get(key, settings[key]) != settings[key] for key in settings):
         raise ValueError('Keep the same batch size and accumulation when resuming this run.')
+    # A resume uses the saved model and optimizer, never reinitializes from
+    # another pretraining source. Legacy runs used ImageNet initialization.
+    settings['pretraining'] = prior.get('pretraining', 'imagenet') if checkpoint else args.pretrain
+    if checkpoint:
+        cfg.pretraining = dict(mode=settings['pretraining'], resume_from=str(checkpoint))
     if checkpoint and checkpoint_meta['iter'] >= cfg.train_cfg.max_iters:
         print(f'Training already reached {checkpoint_meta["iter"]} iterations; nothing to resume.', flush=True)
         return
@@ -212,6 +231,12 @@ def run(args, work_dir):
         if not args.test.is_file():
             raise FileNotFoundError(args.test)
     runner = AtomicRunner.from_cfg(cfg)
+    if coco_weights is not None:
+        from detection.coco_transfer import CocoTransferHook
+        runner.register_hook(CocoTransferHook(coco_weights))
+    elif checkpoint_meta and checkpoint_meta.get('coco_pretraining'):
+        from detection.coco_transfer import CocoTransferHook
+        runner.register_hook(CocoTransferHook(report=checkpoint_meta['coco_pretraining']))
     pause = LaptopPauseHook(settings, verify_updates=args.smoke_test)
     runner.register_hook(pause)
     if normalized is not None:
