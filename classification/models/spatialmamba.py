@@ -388,7 +388,7 @@ class SpatialMambaLayer(nn.Module):
 
     def forward(self, x):
         for blk in self.blocks:
-            if self.use_checkpoint:
+            if self.use_checkpoint and self.training and torch.is_grad_enabled():
                 x = checkpoint.checkpoint(blk, x)
             else:
                 x = blk(x)
@@ -541,7 +541,7 @@ class Backbone_SpatialMamba(SpatialMamba):
         # modify layer ========================
         def layer_forward(self: SpatialMambaLayer, x):
             for blk in self.blocks:
-                if self.use_checkpoint:
+                if self.use_checkpoint and self.training and torch.is_grad_enabled():
                     x = checkpoint.checkpoint(blk, x)
                 else:
                     x = blk(x)

@@ -140,8 +140,14 @@ class LaptopPauseHook(Hook):
 
     def before_train(self, runner):
         if self.verify_updates:
-            self.before_head = runner.model.decode_head.conv_seg.weight.detach().clone()
+            self.before_head = self.head_weights(runner.model).detach().clone()
         runner.logger.info(f'Training controls active (PID {os.getpid()}). Press Ctrl+C once to save and pause.')
+
+    @staticmethod
+    def head_weights(model):
+        if hasattr(model, 'roi_head'):
+            return model.roi_head.mask_head.conv_logits.weight
+        return model.decode_head.conv_seg.weight
 
     def before_save_checkpoint(self, runner, checkpoint):
         checkpoint['meta']['laptop_training'] = self.settings

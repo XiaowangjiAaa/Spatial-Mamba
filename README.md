@@ -1,4 +1,4 @@
-## Linux 一键配置与裂缝分割训练
+## Linux 一键配置与裂缝实例分割训练
 
 本仓库保留原始 Spatial-Mamba 项目，并加入 Linux/WSL2 环境安装、裂缝数据转换和预训练微调入口。
 
@@ -20,13 +20,13 @@ bash setup_linux.sh --base    # 仅安装基础模型环境
 bash setup_linux.sh --check   # 检查已有环境，不重新安装
 python train_crack.py          # 有断点则自动继续；没有则从预训练权重开始
 python train_crack.py --resume # 要求从当前目录的最新完整断点继续
-python train_crack.py --resume work_dirs/crack_tiny/iter_1200.pth # 指定断点
-python train_crack.py --test work_dirs/crack_tiny/best_mIoU_iter_1000.pth  # 替换为实际最佳权重路径
+python train_crack.py --resume work_dirs/crack_instance_tiny/iter_1200.pth # 指定实例分割断点
+python train_crack.py --test work_dirs/crack_instance_tiny/best_coco_segm_mAP_iter_1000.pth # 替换为实际权重路径
 ```
 
-原始 `crack-seg` 数据随仓库提供：训练 3719 张、验证 200 张、测试 112 张。训练入口把 YOLO 多边形标注转换为背景=0、裂缝=1 的语义掩码，结果保存在 `crack-seg-mmseg/`；原始数据保持不变。新增的两张训练 PNG 也会纳入，图片格式会在生成的数据目录中统一。
+原始 `crack-seg` 数据随仓库提供：训练 3719 张、验证 200 张、测试 112 张。默认任务是实例分割：YOLO 标签每一行保留为独立实例，转换为包含独立 polygon、bbox、area 的 COCO 标注，结果保存在 `crack-seg-coco/`。不把不同实例合并为语义掩码，原始图片和标注保持不变；新增的两张训练 PNG 也会纳入。
 
-默认采用 ImageNet 预训练 Spatial-Mamba-Tiny 骨干 + 新建 UPerNet 二分类头，416×416 输入、batch size 2、梯度累积 4 次、AMP、20000 次迭代，每 1000 次验证、每 100 次迭代保存完整断点。预训练文件自动校验与 Tiny 骨干的参数形状及实际加载值；`--smoke-test` 运行两次迭代和两张验证图，并检查优化器是否实际更新参数。每次默认试训使用独立的带时间戳目录。
+默认采用 ImageNet 预训练 Spatial-Mamba-Tiny 骨干 + Mask R-CNN（FPN、检测框和实例掩码头），单个前景类别 crack，416×416 输入、batch size 1、梯度累积 4 次、AMP、20000 次迭代，每 1000 次验证、每 100 次迭代保存完整断点。验证输出 Box/Mask mAP@[0.50:0.95]、mAP50、mAP75，日志键分别以 `coco/bbox_` 和 `coco/segm_` 开头。预训练文件自动校验与 Tiny 骨干的参数形状及实际加载值；`--smoke-test` 运行两次迭代和两张验证图，并检查掩码头是否实际更新参数。每次默认试训使用独立的带时间戳目录。
 
 笔记本暂停与恢复：按一次 **Ctrl+C**，程序会完成当前梯度累积周期、保存断点，显示 `PAUSED SAFELY` 后退出；也支持 Linux `SIGTERM`。下次激活环境并运行同一条命令即可自动继续。恢复包含模型、AdamW 优化器、学习率调度器、AMP 缩放及迭代进度；随机增强/数据加载的顺序不保证与从不中断的运行逐位一致。验证过程中暂停会等待当前验证阶段结束。
 
@@ -34,14 +34,16 @@ python train_crack.py --test work_dirs/crack_tiny/best_mIoU_iter_1000.pth  # 替
 
 ```bash
 python train_crack.py --save-interval 40 # 更频繁保存，间隔必须是梯度累积次数 4 的倍数
-python train_crack.py --fresh --work-dir work_dirs/crack_tiny_run2 # 新建一轮训练，保留旧结果
+python train_crack.py --fresh --work-dir work_dirs/crack_instance_run2 # 新建一轮训练，保留旧结果
 ```
 
 自定义 `--work-dir` 的任务恢复时要继续使用相同目录。`--fresh` 不覆盖已有断点；`--resume` 找不到完整断点时会报错。已完成目标迭代次数的任务再次启动会提示已完成。
 
-训练配置：[`segmentation/configs/crack/spatial_mamba_tiny_crack.py`](segmentation/configs/crack/spatial_mamba_tiny_crack.py)。正式训练结果在 `work_dirs/crack_tiny/`，最佳模型是 `best_mIoU_iter_*.pth`。关注验证表中 `crack` 类的 IoU、Dice；测试集用于最终评估。
+实例分割配置：[`detection/configs/crack/mask_rcnn_spatial_mamba_tiny_crack.py`](detection/configs/crack/mask_rcnn_spatial_mamba_tiny_crack.py)。正式训练结果在 `work_dirs/crack_instance_tiny/`，分别保存最佳 Box mAP 和 Mask mAP 模型；测试集用于最终评估。
 
-训练日志、模型权重、环境、缓存和自动生成的掩码已由 `.gitignore` 排除。下载或训练产生的文件仍保留在本地。
+旧的 UPerNet 语义分割入口仍可通过 `python train_crack.py --task semantic` 使用，对应 `work_dirs/crack_tiny/` 和 IoU/Dice 指标。语义分割断点不能直接续训 Mask R-CNN；默认实例任务使用独立目录，并拒绝恢复不匹配任务的断点。两种任务共享预训练骨干和笔记本安全暂停功能。
+
+训练日志、模型权重、环境、缓存和自动生成的 COCO 标注/语义掩码已由 `.gitignore` 排除。下载或训练产生的文件仍保留在本地。
 
 ---
 

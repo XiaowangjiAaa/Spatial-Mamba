@@ -3,6 +3,7 @@
 /setup-logs/
 /pretrained/
 /crack-seg-mmseg/
+/crack-seg-coco/
 **/work_dirs/
 **/output/
 *.log

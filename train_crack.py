@@ -1,4 +1,4 @@
-"""Prepare YOLO polygon masks and fine-tune Spatial-Mamba-Tiny with MMSeg."""
+"""Fine-tune Spatial-Mamba-Tiny: instance segmentation by default."""
 import argparse
 import hashlib
 import json
@@ -116,6 +116,8 @@ def pretrained(path, download):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--task', choices=('instance', 'semantic'), default='instance',
+                        help='instance: Mask R-CNN with Box/Mask mAP (default); semantic: UPerNet with IoU/Dice')
     parser.add_argument('--data', type=Path, default=ROOT / 'crack-seg')
     parser.add_argument('--weights', type=Path, default=ROOT / 'pretrained/spatial_mamba_tiny.pth')
     parser.add_argument('--download-pretrained', action='store_true')
@@ -137,8 +139,9 @@ def main():
     os.chdir(ROOT)
     if args.smoke_test and args.work_dir is None:
         from datetime import datetime
-        args.work_dir = ROOT / 'work_dirs' / ('crack_tiny_smoke_' + datetime.now().strftime('%Y%m%d_%H%M%S'))
-    work_dir = (args.work_dir or ROOT / 'work_dirs/crack_tiny').resolve()
+        args.work_dir = ROOT / 'work_dirs' / (f'crack_{args.task}_smoke_' + datetime.now().strftime('%Y%m%d_%H%M%S'))
+    default_run = 'crack_instance_tiny' if args.task == 'instance' else 'crack_tiny'
+    work_dir = (args.work_dir or ROOT / 'work_dirs' / default_run).resolve()
     from segmentation.laptop_training import training_lock
     with training_lock(work_dir):
         run(args, work_dir)
@@ -146,8 +149,12 @@ def main():
 
 def run(args, work_dir):
     from segmentation.laptop_training import AtomicRunner, LaptopPauseHook, close_dataloaders, resolve_checkpoint
-    destination = ROOT / 'crack-seg-mmseg'
-    prepare(args.data.resolve(), destination)
+    destination = ROOT / ('crack-seg-coco' if args.task == 'instance' else 'crack-seg-mmseg')
+    if args.task == 'instance':
+        from detection.crack_data import prepare_instances
+        prepare_instances(args.data.resolve(), destination)
+    else:
+        prepare(args.data.resolve(), destination)
     if args.prepare_only:
         return
     checkpoint, checkpoint_meta = (None, None) if args.test else resolve_checkpoint(
@@ -157,6 +164,11 @@ def run(args, work_dir):
     if args.resume and checkpoint is None:
         raise FileNotFoundError(f'No full checkpoint found in {work_dir}')
     if checkpoint:
+        previous_task = checkpoint_meta.get('laptop_training', {}).get('task')
+        if previous_task is None:
+            previous_task = 'instance' if 'MaskRCNN' in checkpoint_meta.get('cfg', '') else 'semantic'
+        if previous_task != args.task:
+            raise ValueError(f'This is a {previous_task} checkpoint; it cannot resume {args.task} training. Use the pretrained backbone for a new run.')
         print(f'Resuming {checkpoint} at iteration {checkpoint_meta["iter"]}', flush=True)
     normalized = None
     if not args.test and checkpoint is None:
@@ -164,9 +176,12 @@ def run(args, work_dir):
         os.environ['CRACK_PRETRAINED'] = str(weights)
     else:
         os.environ.pop('CRACK_PRETRAINED', None)
-    os.environ['CRACK_DATA_ROOT'] = str(destination)
+    os.environ['CRACK_DATA_ROOT'] = str(args.data.resolve() if args.task == 'instance' else destination)
+    os.environ['CRACK_COCO_ROOT'] = str(destination)
     from mmengine.config import Config
-    cfg = Config.fromfile(ROOT / 'segmentation/configs/crack/spatial_mamba_tiny_crack.py')
+    config = ('detection/configs/crack/mask_rcnn_spatial_mamba_tiny_crack.py' if args.task == 'instance'
+              else 'segmentation/configs/crack/spatial_mamba_tiny_crack.py')
+    cfg = Config.fromfile(ROOT / config)
     cfg.work_dir = str(work_dir)
     cfg.resume = checkpoint is not None
     cfg.load_from = str(checkpoint) if checkpoint else None
@@ -183,8 +198,9 @@ def run(args, work_dir):
     accumulation = cfg.optim_wrapper.accumulative_counts
     if cfg.default_hooks.checkpoint.interval % accumulation:
         raise ValueError(f'--save-interval must be a multiple of gradient accumulation ({accumulation})')
-    settings = dict(batch_size=cfg.train_dataloader.batch_size, accumulation=accumulation)
-    if checkpoint_meta and checkpoint_meta.get('laptop_training', settings) != settings:
+    settings = dict(task=args.task, batch_size=cfg.train_dataloader.batch_size, accumulation=accumulation)
+    prior = checkpoint_meta.get('laptop_training', {}) if checkpoint_meta else {}
+    if any(prior.get(key, settings[key]) != settings[key] for key in settings):
         raise ValueError('Keep the same batch size and accumulation when resuming this run.')
     if checkpoint and checkpoint_meta['iter'] >= cfg.train_cfg.max_iters:
         print(f'Training already reached {checkpoint_meta["iter"]} iterations; nothing to resume.', flush=True)
@@ -215,7 +231,7 @@ def run(args, work_dir):
         if args.smoke_test and not pause.paused:
             import torch
             assert runner.optim_wrapper.optimizer.state, 'AMP skipped every optimizer step'
-            assert not torch.equal(pause.before_head, runner.model.decode_head.conv_seg.weight), 'Head weights did not update'
+            assert not torch.equal(pause.before_head, pause.head_weights(runner.model)), 'Head weights did not update'
             print('SMOKE TEST PASSED: pretrained backbone, finite optimizer updates and validation.', flush=True)
 
 
