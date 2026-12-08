@@ -64,6 +64,19 @@ class StateFusion(nn.Module):
         self.kernel_3_2 = nn.Parameter(torch.ones(dim, 1, 3, 3))
         self.alpha = nn.Parameter(torch.ones(3), requires_grad=True)
 
+    def train(self, mode=True):
+        # Fused evaluation weights are derived from trainable parameters.
+        # Every return to training must discard the previous validation cache.
+        if mode:
+            self.__dict__.pop('_merge_weight', None)
+        return super().train(mode)
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        # Loading a different checkpoint into an evaluated model also changes
+        # the source parameters of the fused kernel.
+        self.__dict__.pop('_merge_weight', None)
+        return super()._load_from_state_dict(*args, **kwargs)
+
     @staticmethod
     def padding(input_tensor, padding):
         return torch.nn.functional.pad(input_tensor, padding, mode='replicate')
