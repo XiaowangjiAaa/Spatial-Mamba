@@ -1,3 +1,37 @@
+## Linux 一键配置与裂缝分割训练
+
+本仓库保留原始 Spatial-Mamba 项目，并加入 Linux/WSL2 环境安装、裂缝数据转换和预训练微调入口。
+
+支持 Ubuntu 22.04 / 24.04 x86_64。已在 Ubuntu 22.04 WSL2 + RTX 4060 Laptop 8GB 上验证；原生 Linux 和 Ubuntu 24.04 尚未实机验证。先确保 NVIDIA 驱动正常，`nvidia-smi` 能识别 GPU。此基线使用 CUDA 11.8，支持计算能力 7.x–9.x 的 GPU；RTX 50 系列等更新架构需要另配工具链。
+
+```bash
+git clone https://github.com/XiaowangjiAaa/Spatial-Mamba.git
+cd Spatial-Mamba
+bash setup_linux.sh
+source ~/.local/share/spatial-mamba/activate.sh
+python train_crack.py --download-pretrained --smoke-test
+python train_crack.py
+```
+
+`bash setup_linux.sh` 默认安装分割/检测所需 OpenMMLab 依赖，包括 Python 3.10、PyTorch 2.0.1+cu118、CUDA Toolkit 11.8、GCC 11、两个本地 CUDA 扩展及预训练权重下载工具。首次安装需要网络和数 GB 空间；普通用户会被提示输入 sudo 密码，Ubuntu GPU 容器也可用 root 执行。驱动需要提前就绪，脚本只安装用户环境中的 CUDA Toolkit。
+
+```bash
+bash setup_linux.sh --base    # 仅安装基础模型环境
+bash setup_linux.sh --check   # 检查已有环境，不重新安装
+python train_crack.py --resume  # 继续中断的正式训练
+python train_crack.py --test work_dirs/crack_tiny/best_mIoU_iter_1000.pth  # 替换为实际最佳权重路径
+```
+
+原始 `crack-seg` 数据随仓库提供：训练 3719 张、验证 200 张、测试 112 张。训练入口把 YOLO 多边形标注转换为背景=0、裂缝=1 的语义掩码，结果保存在 `crack-seg-mmseg/`；原始数据保持不变。新增的两张训练 PNG 也会纳入，图片格式会在生成的数据目录中统一。
+
+默认采用 ImageNet 预训练 Spatial-Mamba-Tiny 骨干 + 新建 UPerNet 二分类头，416×416 输入、batch size 2、梯度累积 4 次、AMP、20000 次迭代，每 1000 次验证并保存权重。预训练文件自动校验与 Tiny 骨干的参数形状及实际加载值；`--smoke-test` 运行两次迭代和两张验证图，并检查优化器是否实际更新参数。
+
+训练配置：[`segmentation/configs/crack/spatial_mamba_tiny_crack.py`](segmentation/configs/crack/spatial_mamba_tiny_crack.py)。正式训练结果在 `work_dirs/crack_tiny/`，最佳模型是 `best_mIoU_iter_*.pth`。关注验证表中 `crack` 类的 IoU、Dice；测试集用于最终评估。
+
+训练日志、模型权重、环境、缓存和自动生成的掩码已由 `.gitignore` 排除。下载或训练产生的文件仍保留在本地。
+
+---
+
 <div align="center">
 
 <h1>Spatial-Mamba: Effective Visual State Space Models via Structure-Aware State Fusion</h1>

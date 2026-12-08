@@ -1,0 +1,11 @@
+# Compatible baseline for this repository and RTX 4060 / CUDA 11.8.
+torch==2.0.1
+torchvision==0.15.2
+torchaudio==2.0.2
+triton==2.0.0
+numpy==1.26.4
+opencv-python==4.10.0.84
+setuptools==69.5.1
+pip<25
+wheel<0.46
+timm==0.4.12

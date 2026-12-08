@@ -1,0 +1,39 @@
+# Training runs, logs, downloaded weights and regenerated data.
+/work_dirs/
+/setup-logs/
+/pretrained/
+/crack-seg-mmseg/
+**/work_dirs/
+**/output/
+*.log
+events.out.tfevents.*
+*.pth
+*.pt
+*.ckpt
+*.cache
+
+# Python build products and local environments.
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+*.o
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.conda/
+.pytest_cache/
+.mypy_cache/
+
+# Local editor settings and credentials.
+.idea/
+.vscode/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.DS_Store
+Thumbs.db
